@@ -7,6 +7,7 @@
 ## 文档导航
 
 - **完整使用、配置、刷机与排障手册**：[docs/MANUAL.md](docs/MANUAL.md)
+- **实机测试记录与当前已知问题（GPD WIN Mini 2025）**：[docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)
 - **路线 2（推荐）：整盘单步直刷镜像制作与刷机指南**：[deploy/ROUTE2_IMAGE_GUIDE.md](deploy/ROUTE2_IMAGE_GUIDE.md)
 - **路线 1（备选）：分步脚本部署指南**：[deploy/DEPLOY_GUIDE.md](deploy/DEPLOY_GUIDE.md)
 

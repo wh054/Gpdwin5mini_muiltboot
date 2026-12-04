@@ -2,6 +2,8 @@
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::cell::RefCell;
 use uefi::boot::{self, LoadImageSource};
 use uefi::proto::BootPolicy;
 use uefi::proto::loaded_image::LoadedImage;
@@ -14,6 +16,10 @@ use crate::plog;
 use crate::volumes;
 
 const EFI_OS_INDICATIONS_BOOT_TO_FW_UI: u64 = 1;
+
+struct DriverStore(RefCell<Vec<Handle>>);
+unsafe impl Sync for DriverStore {}
+static LOADED_DRIVERS: DriverStore = DriverStore(RefCell::new(Vec::new()));
 
 /// 从自身卷的 `dir` 目录加载所有 `.efi` 驱动（例如 `UsbXbox360Dxe.efi`），并重新连接 USB 控制器。
 pub fn load_drivers(dir: &str) {
@@ -41,6 +47,9 @@ pub fn load_drivers(dir: &str) {
             Ok(img) => match boot::start_image(img) {
                 Ok(()) => {
                     plog!("driver loaded: {}", path);
+                    if let Ok(mut v) = LOADED_DRIVERS.0.try_borrow_mut() {
+                        v.push(img);
+                    }
                     loaded_any = true;
                 }
                 Err(e) => {
@@ -64,8 +73,30 @@ pub fn load_drivers(dir: &str) {
     }
 }
 
+/// 在把控制权移交给子系统引导程序前，断开并卸载我们动态加载的驱动（停止 4ms USB 异步传输，避免干扰 winload.efi）。
+pub fn unload_drivers() {
+    let drivers: Vec<Handle> = match LOADED_DRIVERS.0.try_borrow_mut() {
+        Ok(mut v) => core::mem::take(&mut *v),
+        Err(_) => return,
+    };
+    if drivers.is_empty() {
+        return;
+    }
+    if let Ok(usb_handles) = boot::find_handles::<UsbIo>() {
+        for drv in &drivers {
+            for &usb in &usb_handles {
+                let _ = boot::disconnect_controller(usb, Some(*drv), None);
+            }
+        }
+    }
+    for drv in drivers {
+        let _ = boot::unload_image(drv);
+    }
+}
+
 /// 加载并运行任意卷上的 EFI 二进制文件（含可选命令行参数）。
 pub fn chainload_on(vol_handle: Handle, path: &str, args: &str) -> Result<(), String> {
+    unload_drivers();
     let dp = volumes::build_file_device_path(vol_handle, path)
         .ok_or_else(|| format!("无法构造设备路径: {}", path))?;
 

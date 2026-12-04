@@ -76,17 +76,13 @@ pub fn run() -> Status {
         .collect();
     let items = MenuItem::build_list(&cfg, &availability);
 
-    // 7. 初始化显示与字体
-    let Some(mut disp) = Display::init(cfg.resolution, cfg.rotation) else {
+    // 7. 初始化显示与字体（封装为 Option，以便在启动子系统前先彻底释放 17MB 字体与帧缓冲内存，避免 Windows winload 报 0xc0000017）
+    let mut render_ctx = RenderCtx::init(&cfg, self_vol);
+    if render_ctx.is_none() {
         plog!("GOP init failed");
         flush_log(self_vol, &cfg);
         return Status::DEVICE_ERROR;
-    };
-    let (lw, lh) = disp.logical_size();
-    let mut canvas = Canvas::new(lw, lh);
-
-    let font_bytes = self_vol.and_then(|v| volumes::read_file_on(v, &cfg.font));
-    let mut text = TextRenderer::new(font_bytes);
+    }
 
     let selected = items
         .iter()
@@ -113,8 +109,13 @@ pub fn run() -> Status {
 
     loop {
         if dirty {
-            ui::render(&mut canvas, &mut text, &cfg, &items, &ui);
-            canvas.present(&mut disp);
+            if render_ctx.is_none() {
+                render_ctx = RenderCtx::init(&cfg, self_vol);
+            }
+            if let Some(ref mut ctx) = render_ctx {
+                ui::render(&mut ctx.canvas, &mut ctx.text, &cfg, &items, &ui);
+                ctx.canvas.present(&mut ctx.disp);
+            }
             dirty = false;
         }
 
@@ -150,6 +151,7 @@ pub fn run() -> Status {
                     Event::Confirm => {
                         if let Some((vol, _, path)) = ui.advanced_items.get(ui.advanced_selected).cloned() {
                             flush_log(self_vol, &cfg);
+                            render_ctx = None;
                             if let Err(e) = bootload::chainload_on(vol, &path, "") {
                                 ui.error = Some(e);
                                 ui.in_advanced = false;
@@ -190,7 +192,7 @@ pub fn run() -> Status {
                     dirty = true;
                 }
                 Event::Confirm => {
-                    if let Some(res) = activate_selected(&cfg, &items, &mut ui, self_vol) {
+                    if let Some(res) = activate_selected(&cfg, &items, &mut ui, self_vol, &mut render_ctx) {
                         return res;
                     }
                     dirty = true;
@@ -203,7 +205,7 @@ pub fn run() -> Status {
                 ticks_in_sec = 0;
                 if sec <= 1 {
                     ui.countdown = None;
-                    if let Some(res) = activate_selected(&cfg, &items, &mut ui, self_vol) {
+                    if let Some(res) = activate_selected(&cfg, &items, &mut ui, self_vol, &mut render_ctx) {
                         return res;
                     }
                     dirty = true;
@@ -216,11 +218,29 @@ pub fn run() -> Status {
     }
 }
 
+struct RenderCtx {
+    disp: Display,
+    canvas: Canvas,
+    text: TextRenderer,
+}
+
+impl RenderCtx {
+    fn init(cfg: &Config, self_vol: Option<uefi::Handle>) -> Option<Self> {
+        let disp = Display::init(cfg.resolution, cfg.rotation)?;
+        let (lw, lh) = disp.logical_size();
+        let canvas = Canvas::new(lw, lh);
+        let font_bytes = self_vol.and_then(|v| volumes::read_file_on(v, &cfg.font));
+        let text = TextRenderer::new(font_bytes);
+        Some(Self { disp, canvas, text })
+    }
+}
+
 fn activate_selected(
     cfg: &Config,
     items: &[MenuItem],
     ui: &mut UiState,
     self_vol: Option<uefi::Handle>,
+    render_ctx: &mut Option<RenderCtx>,
 ) -> Option<Status> {
     let item = items.get(ui.selected)?;
     match item.kind {
@@ -234,6 +254,8 @@ fn activate_selected(
                 let _ = state::set(state::LAST, &entry.id);
             }
             flush_log(self_vol, cfg);
+            // 启动子系统前彻底释放字体缓存、软渲染画布与 GOP 协议句柄，清出大块连续 UEFI 内存
+            *render_ctx = None;
             if let Err(e) = bootload::launch(entry) {
                 ui.error = Some(e);
             }

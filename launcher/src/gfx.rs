@@ -2,7 +2,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use uefi::boot::{self, ScopedProtocol};
+use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol};
 use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput, PixelFormat};
 
 use crate::config::Resolution;
@@ -63,7 +63,18 @@ pub struct Display {
 impl Display {
     pub fn init(res_cfg: Resolution, rotation: u32) -> Option<Self> {
         let handle = boot::get_handle_for_protocol::<GraphicsOutput>().ok()?;
-        let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(handle).ok()?;
+        // 使用 GetProtocol 而非 Exclusive，避免影响子引导程序（如 Windows bootmgfw/winload）接管 GOP
+        let mut gop = unsafe {
+            boot::open_protocol::<GraphicsOutput>(
+                OpenProtocolParams {
+                    handle,
+                    agent: boot::image_handle(),
+                    controller: None,
+                },
+                OpenProtocolAttributes::GetProtocol,
+            )
+        }
+        .ok()?;
 
         match res_cfg {
             Resolution::Keep => {}
