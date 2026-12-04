@@ -1,0 +1,7 @@
+launcher/target/
+build/
+deploy/downloads/
+deploy/payload/
+*.log
+*.iso
+*.wim

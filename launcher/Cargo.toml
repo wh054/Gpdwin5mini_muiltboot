@@ -1,0 +1,22 @@
+﻿[package]
+name = "pocketboot"
+version = "0.1.0"
+edition = "2021"
+description = "Handheld-friendly UEFI boot launcher for GPD WIN 5 mini (Windows / SteamOS / Android)"
+license = "MIT"
+
+[dependencies]
+uefi = { version = "0.41", features = ["alloc", "global_allocator", "panic_handler", "logger"] }
+ab_glyph = { version = "0.2", default-features = false, features = ["libm"] }
+font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
+libm = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
