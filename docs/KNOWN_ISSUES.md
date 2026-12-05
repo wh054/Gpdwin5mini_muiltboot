@@ -1,4 +1,4 @@
-# 实机测试记录与当前已知问题（GPD WIN Mini 2025 / `G1617-02-L`）
+# 实机测试记录与问题解决归档（GPD WIN Mini 2025 / `G1617-02-L`）
 
 - **测试设备**：GPD WIN Mini 2025（主板 `G1617-02-L`，AMD 8840U，Intel AX210 Wi-Fi，内置手柄 `045e:028e` Xbox 360 Controller）
 - **测试存储**：WD Blue SN580 1TB（`931.5 GiB`）+ 128 GB exFAT TF 卡
@@ -6,46 +6,51 @@
 
 ---
 
-## 一、已验证通过项
+## 一、四系统实机全部验证通过项
 
-- **单步直刷与自动扩容**：使用免 Ventoy 双分区 U 盘通过 `flash-to-ssd.sh` 稀疏直刷 `gpd512g-3os.img.zst`（SHA256 校验通过），耗时 `3 分 54 秒`，GPT 修复与 `p7 (BAZZITE)` 自动扩容至 `751.5 GiB` 正常，`PocketBoot` 置顶为 `BootOrder` 第一项。
-- **PocketBoot 启动器界面**：原生横屏正常渲染中文菜单与星轨界面；手柄方向切换与实体键盘 `Enter` 确认可用。
-- **常驻救援系统（Rescue SSH）**：离线启动 `SystemRescue 13.03` 正常，Intel AX210 Wi-Fi 联网正常，OpenSSH 自动启动且远程 SSH 维护已实测可用。
-- **Android（Bliss OS 16.9.7）**：PocketBoot 通过 EFI Stub 加载 `\android\kernel` + `\android\initrd.img` 并挂载 `p5 /blissos/system.efs`，可正常进入安卓系统界面。
+- **PocketBoot 启动器**：原生横屏正常渲染中文菜单与星轨界面；手柄方向切换与 **`A` 键确认**、实体键盘均可用。
+- **Windows 11 24H2（`128 GiB` NTFS）**：正常启动与使用；提供双击脚本 [fix-pocketboot-order.bat](../deploy/windows/fix-pocketboot-order.bat)（中英文系统通用）一键将 PocketBoot 置顶、关闭快速启动、开启 UTC 时钟并注册防抢启动项计划任务。
+- **SteamOS / Bazzite（`150 GiB` Btrfs）**：开机自动登录 `bazzite` 进入 **Steam Gaming Mode**（`Steam Big Picture Plus`），桌面模式与游戏模式切换正常；开机自动挂载 `SHARE` 共享盘至 `/var/mnt/SHARE`（`~/SHARE`）。
+- **Android / Bliss OS 16.9.7（`48 GiB` ext4）**：
+  - 正常启动与使用，已验证原生 `x86_64` 应用（Firefox / Clash Meta 等）安装运行正常；
+  - Wi-Fi 自动连接且无「网络连接受限」；
+  - 固定端口无线 ADB（`5555`）开机自动监听；
+  - TF 卡专用目录隔离挂载至 `/data/TF_Android`（读写满速，TF 卡根目录与 `SHARE` 对安卓完全不可见）。
+- **常驻救援系统（Rescue SSH / SystemRescue 13.03）**：离线启动正常，开机通过 `/run/archiso/bootmnt/autorun/autorun` 读取 ESP `\EFI\pocketboot\rescue-wifi.conf` 自动连接 Wi-Fi 并开启 OpenSSH。
+- **1 TB SSD 实机最终分区布局**：
+  - `p1` ESP（`1 GiB` FAT32）/ `p2` MSR（`16 MiB`）/ `p3` Windows（`128 GiB` NTFS）/ `p4` WinRE（`1 GiB` NTFS）
+  - `p5` ANDROID（`48 GiB` ext4）/ `p6` BAZZITE_BOOT（`2 GiB` ext4）/ `p7` BAZZITE（`150 GiB` Btrfs）/ `p8` SHARE（`601.5 GiB` exFAT，三系统互通共享盘）
 
 ---
 
-## 二、当前待解决的问题
+## 二、已定位并彻底解决的关键问题
 
-### 1. Windows 11 启动蓝屏：`winload.efi` 错误 `0xc0000017`
-- **现象**：从 PocketBoot 选择 Windows 11 后进入蓝色 Recovery 界面，提示 `File: \Windows\system32\winload.efi`，`Error code: 0xc0000017`。
-- **已尝试但未解决**：
-  - 核查 `\EFI\Microsoft\Boot\BCD` 未发现 `badmemorylist`（`1700000a`）项；
-  - PocketBoot 已改为非独占 `GetProtocol` 打开 GOP，并在启动前释放 17.7 MB 字体缓存、画布内存并断开/卸载 `UsbXbox360Dxe.efi`，问题依旧。
-- **下一步排查方向**：
-  1. 开机按 `F7` 直接从主板启动菜单选 `Windows Boot Manager`，确认是否脱离 PocketBoot 后仍报 `0xc0000017`；
-  2. 蓝屏界面按 `F1` 进入 WinRE 命令行（或进 WinPE），在真机上原生重建 BCD（`bcdboot C:\Windows /s S: /f UEFI`）并检查 `bcdedit /enum all`；
-  3. 检查真机内存映射与离线 VHDX 生成的 BCD 分区定位差异。
+### 1. Windows 11 启动蓝屏 `0xc0000017` / `0xc0000221` — **已解决**
+- **根因**：旧版 `deploy/flash/flash-to-ssd.sh` 使用 `zstdcat | dd bs=16M conv=sparse` 且刷盘前未执行 `blkdiscard`。在已有旧数据的物理 NVMe SSD 上，`conv=sparse` 跳过全 `0` 块导致旧盘残留脏数据混入新系统文件（实测 `\Windows\System32\ntoskrnl.exe` PE 校验和失败，触发 `0xc0000221`）。
+- **修复**：
+  1. 修复 [flash-to-ssd.sh](../deploy/flash/flash-to-ssd.sh)：写入前先执行 `blkdiscard -f`，移除危险的 `conv=sparse`，加上 `iflag=fullblock` 确保逐字节写干净；
+  2. 真机在 Rescue SSH 下对 `nvme0n1p3` 执行 `blkdiscard -f` + `mkfs.ntfs` 后通过 `wimapply` 原地重新释放 GPD 原厂 `Install.wim`，`bootmgfw.efi` / `winload.efi` / `ntoskrnl.exe` PE 校验和全部通过；
+  3. 修复 [install-bootorder-guard.ps1](../deploy/windows/install-bootorder-guard.ps1) 在中文 Windows 下 `bcdedit /enum firmware` 输出中文关键字导致正则不匹配的 Bug，并新增纯 ASCII 双击脚本 [fix-pocketboot-order.bat](../deploy/windows/fix-pocketboot-order.bat)。
 
-### 2. Bazzite 卡在 SDDM 登录页，无法进入系统
-- **现象**：进入 Bazzite 图形登录页（`Session: Steam Big Picture Plus`），提示 `Select your user and enter password`，界面中无可选用户。
-- **已尝试但未解决**：
-  - 通过救援系统 chroot 创建了用户 `bazzite`（UID `1000`，密码 `bazzite`，加入 `wheel` 组），并将 `/etc/sddm.conf.d/zz-bazzite-autologin.conf` 改为 `User=bazzite`，重启后现象依旧。
-- **下一步排查方向**：
-  1. 在救援系统挂载 Bazzite 查看 `/var/log` 与 `journalctl`（特别是 `sddm` 日志），确认 SDDM 忽略用户的原因（常见原因：OSTree 下 `SELinux` 上下文未 `restorecon` 导致 `/etc/sddm.conf.d/` 或 `/var/home/bazzite` 被拦截，或 `accountsservice` / `MIN_UID` / `bazzite` 首次启动向导配置缺失）；
-  2. 尝试对 `/etc/passwd`、`/etc/shadow`、`/etc/sddm.conf.d` 和 `/var/home/bazzite` 修复 SELinux 标签（或首次启动临时内核参数 `enforcing=0` 验证）。
+### 2. Bazzite 卡在 SDDM 登录页无可选用户 & Steam Gaming Mode 闪退 — **已解决**
+- **根因**：
+  1. `/ostree/deploy/default/deploy/` 下存在多个 OSTree 部署目录，早期修复改到了旧部署而非当前激活部署，且在无 SELinux 的救援系统中编辑 `/etc/passwd` 等文件丢失了 `security.selinux` 扩展属性；
+  2. 同样受旧版 `conv=sparse` 写盘污染，Btrfs 报出上万次全 `0` 块（`expected csum 0x8941f998`）校验错误，`ostree fsck --all` 查出 22 个损坏对象（含 `/usr/lib64/libpython3.15.so.1.0`），导致 `gamescope-session-plus` 启动即崩并回退桌面。
+- **修复**：
+  1. 在真正激活的 OSTree 部署中创建 `bazzite`（UID `1000`，`wheel` 组），配置 `zz-bazzite-autologin.conf` 并使用 Bazzite 自带 `setfiles` 恢复 `/etc/passwd`、`/etc/shadow`、`/etc/group`、`/var/home/bazzite` 及 `/etc/fstab` 的 SELinux 上下文；
+  2. 删除 22 个损坏对象及对应的 9 个容器层缓存 ref，通过 `rpm-ostree rebase` 在线拉取干净层完成自愈（`REPAIRED_22_OBJECTS_ERRORS=0`），重启后直接正常进入 Steam Gaming Mode。
 
-### 3. PocketBoot 菜单中手柄 `A` 键无法确认
-- **现象**：在 PocketBoot 界面手柄可以上下切换条目，但按 `A` 键无法触发确认；实体键盘按 `Enter` 可以正常启动。
-- **已尝试但未解决**：
-  - 真机日志 `/EFI/Xbox360/driver_20261204.log` 确认驱动已匹配 `VID:0x045E PID:0x028E` 并加载 `config.ini`；
-  - `input.rs` 已改为轮询全部 `SimpleTextInput` 与 `SimplePointer` 句柄，问题依旧。
-- **下一步排查方向**：
-  1. 开启 `config.ini` 中 `log = true` 并在 `input.rs` 记录手柄按下 `A` 键时实际收到的 `(ScanCode, Char16)` 原始键值；
-  2. 排查 `UsbXbox360Dxe` 的 `ButtonA=KeyEnter` 是否在 `config.ini` 解析或 HID→UEFI 转换中存在差异（可尝试改用十六进制 `0x28` 或 `KeySpace` 测试）。
+### 3. SystemRescue 13 救援系统开机未自动连 Wi-Fi — **已解决**
+- **根因**：SystemRescue 13 默认仅执行无后缀脚本 `autorun`（未配置 `ar_suffixes` 时跳过 `autorun0`），且 `sysrescue-autorun.service` 为 `Type=oneshot`，后台 `&` 子进程会在脚本退出时被 systemd 回收。
+- **修复**：将救援分区脚本重命名为 `autorun`，并改为同步创建 NetworkManager `autoconnect` 连接配置 + `nmcli dev wifi rescan` 重试。
 
-### 4. Android（Bliss OS 16.9.7）内手柄无响应
-- **现象**：能正常进入 Bliss OS 桌面，但内置手柄（`045e:028e`）在安卓内无反应。
-- **下一步排查方向**：
-  1. 确认 GPD 机身侧面拨动开关处于手柄模式（XInput）而非鼠标模式；
-  2. 在 Bliss OS 终端检查 `lsmod | grep xpad`、`getevent -pl` 及 `/system/usr/keylayout/Vendor_045e_Product_028e.kl` 是否加载。
+### 4. Android（Bliss OS 16.9.7）Wi-Fi 自动重连、固定端口 ADB 与 TF 卡隔离挂载 — **已解决**
+- **Wi-Fi「网络连接受限」与不自动重连**：通过 `settings put global` 将 `captive_portal_http/https/fallback_url` 改为国内可达的 `connect.rom.miui.com/generate_204`，消除误判并恢复开机自动重连。
+- **固定端口无线 ADB**：设置 `persist.adb.tcp.port=5555`（配合 `adb_enabled=1`），开机后自动监听 `5555` 端口，无需每次手动开无线调试。
+- **TF 卡专用子目录彻底隔离挂载（方案 B）**：
+  - 不修改 `system.efs`，通过向原版 `\android\initrd.img.bak` 追加单文件覆盖层（`cat initrd.img.bak overlay.cpio.gz > initrd.img`），在 `mount_data` 之后将 TF 卡内的 `AndroidData/` 单独 `mount --bind` 至 **`/data/TF_Android`**（`fmask=0000,dmask=0000`），并立即 `umount` + `rmdir` 临时挂载点；
+  - 避开 Android 11+ `/sdcard`（`/dev/fuse`）跨文件系统挂载报 `EXDEV (Cross-device link)` 的限制，`/data/TF_Android` 满速读写且 TF 卡根目录（`CodeSpace/`、`Game/`）与 `SHARE` 对安卓完全不可见。
+
+### 5. GPD WIN Mini 内置手柄全系统偶尔无响应（备忘）
+- **现象**：连续多次热重启后，内置手柄 MCU（USB `05e3:0606` Hub 下 `045e:028e` / `045e:0009`）可能出现 USB 仍能枚举但按键扫描假死（连硬件鼠标模式也无反应）。
+- **处理**：彻底关机并拔掉电源线静置 15~20 秒冷启动，或在关机状态下用卡针按机身侧面 Reset 复位孔约 5 秒给 EC/手柄 MCU 断电复位即可恢复。

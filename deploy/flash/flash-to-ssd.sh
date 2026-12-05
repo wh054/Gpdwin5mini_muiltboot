@@ -68,12 +68,15 @@ for part in "${P}"*; do
   [[ -b "${part}" ]] && umount "${part}" 2>/dev/null || true
 done
 
-echo "[1/4] 正在流式解压并稀疏写入 ${DISK}（跳过空白扇区，约 5~10 分钟）..."
-if zstdcat "${IMG}" | dd of="${DISK}" bs=16M conv=sparse status=progress oflag=direct; then
+echo "[1/4] 正在清理旧盘块并流式全量写入 ${DISK}（避免 conv=sparse 残留旧盘脏数据触发 Windows 0xc0000221）..."
+if command -v blkdiscard >/dev/null 2>&1; then
+  blkdiscard -f "${DISK}" 2>/dev/null || true
+fi
+if zstdcat "${IMG}" | dd of="${DISK}" bs=16M iflag=fullblock status=progress oflag=direct; then
   :
 else
-  echo "  direct I/O 不支持，回退标准稀疏写入..."
-  zstdcat "${IMG}" | dd of="${DISK}" bs=16M conv=sparse status=progress
+  echo "  direct I/O 不支持，回退标准流式写入..."
+  zstdcat "${IMG}" | dd of="${DISK}" bs=16M iflag=fullblock status=progress
 fi
 sync
 

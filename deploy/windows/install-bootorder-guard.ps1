@@ -18,8 +18,8 @@ $out = bcdedit /enum firmware | Out-String
 $blocks = $out -split "(\r?\n){2,}"
 $pbGuid = $null
 foreach ($b in $blocks) {
-    if ($b -match "path\s+\\EFI\\pocketboot\\pocketboot\.efi") {
-        if ($b -match "identifier\s+(\{[0-9a-fA-F\-]+\})") {
+    if ($b -match "\\EFI\\pocketboot\\pocketboot\.efi") {
+        if ($b -match "(\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\})") {
             $pbGuid = $Matches[1]
             break
         }
