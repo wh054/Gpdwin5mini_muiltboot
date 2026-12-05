@@ -44,7 +44,10 @@
 - **根因**：SystemRescue 13 默认仅执行无后缀脚本 `autorun`（未配置 `ar_suffixes` 时跳过 `autorun0`），且 `sysrescue-autorun.service` 为 `Type=oneshot`，后台 `&` 子进程会在脚本退出时被 systemd 回收。
 - **修复**：将救援分区脚本重命名为 `autorun`，并改为同步创建 NetworkManager `autoconnect` 连接配置 + `nmcli dev wifi rescan` 重试。
 
-### 4. Android（Bliss OS 16.9.7）Wi-Fi 自动重连、固定端口 ADB 与 TF 卡隔离挂载 — **已解决**
+### 4. Android（Bliss OS 16.9.7）Wi-Fi 自动重连、固定端口 ADB、HEVC 视频解码崩溃与 TF 卡隔离挂载 — **已解决**
+- **HEVC（H.265）视频播放中断 / `c2.android.hevc.decoder` 崩溃**：
+  - **根因**：Bliss OS 16.9.7 `/system/etc/init.sh` 识别的内核参数名是 **`FFMPEG_CODEC2_PREFER=1`**，而旧版 `config/config.ini` 写成了 `FFMPEG_PREFER_C2=1`，导致 `debug.ffmpeg-codec2.rank` 被设为 `4294967295`（禁用 FFmpeg Codec2），ExoPlayer 被迫回退到 Google 软解 `c2.android.hevc.decoder` 并直接崩溃（`Error 0xffffffe0 / DEAD_OBJECT`）。
+  - **修复**：已将 [config.ini](../config/config.ini) 中 Android 启动参数更正为 `FFMPEG_CODEC=1 FFMPEG_CODEC2_PREFER=1`，重启后系统优先使用 `c2.ffmpeg.hevc.decoder`，H.265/HEVC 视频播放恢复正常。
 - **Wi-Fi「网络连接受限」与不自动重连**：通过 `settings put global` 将 `captive_portal_http/https/fallback_url` 改为国内可达的 `connect.rom.miui.com/generate_204`，消除误判并恢复开机自动重连。
 - **固定端口无线 ADB**：设置 `persist.adb.tcp.port=5555`（配合 `adb_enabled=1`），开机后自动监听 `5555` 端口，无需每次手动开无线调试。
 - **TF 卡专用子目录彻底隔离挂载（方案 B）**：
