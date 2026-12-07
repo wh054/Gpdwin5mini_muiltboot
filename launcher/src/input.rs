@@ -41,6 +41,12 @@ impl InputState {
         }
     }
 
+    /// 重新扫描 SimpleTextInput 与 SimplePointer 句柄，使热插拔或延迟枚举的 USB 手柄/键盘即时生效。
+    pub fn refresh_handles(&mut self) {
+        self.text_handles = boot::find_handles::<Input>().unwrap_or_default();
+        self.pointer_handles = boot::find_handles::<Pointer>().unwrap_or_default();
+    }
+
     pub fn poll(&mut self) -> Event {
         // 1. 先查固件标准 ConIn
         let mut key_ev = system::with_stdin(|stdin| match stdin.read_key() {

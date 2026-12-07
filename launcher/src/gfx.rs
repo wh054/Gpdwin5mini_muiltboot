@@ -133,6 +133,7 @@ pub struct Canvas {
     pub h: usize,
     /// 存储为 `0x00RRGGBB`
     pub buf: Vec<u32>,
+    row_scratch: Vec<u32>,
     blt_scratch: Vec<BltPixel>,
 }
 
@@ -142,6 +143,7 @@ impl Canvas {
             w,
             h,
             buf: vec![0; w.saturating_mul(h)],
+            row_scratch: Vec::new(),
             blt_scratch: Vec::new(),
         }
     }
@@ -331,15 +333,96 @@ impl Canvas {
         }
     }
 
+    /// 仅把指定逻辑矩形区域提交到物理显存（用于 60fps+ 滑动动画时的极速局部刷新）。
+    pub fn present_rect(&mut self, disp: &mut Display, rx: i32, ry: i32, rw: i32, rh: i32) {
+        // 旋转或 Bitmask/BltOnly 场景直接退回全屏提交
+        if disp.rotation != 0
+            || !matches!(disp.format, PixelFormat::Bgr | PixelFormat::Rgb)
+        {
+            self.present_with_brightness(disp, 255);
+            return;
+        }
+        let pw = disp.phys_w;
+        let ph = disp.phys_h;
+        let lw = self.w;
+        let lh = self.h;
+        let x0 = rx.max(0) as usize;
+        let y0 = ry.max(0) as usize;
+        let x1 = (rx + rw).max(0) as usize;
+        let y1 = (ry + rh).max(0) as usize;
+        let x1 = x1.min(pw).min(lw);
+        let y1 = y1.min(ph).min(lh);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let copy_w = x1 - x0;
+        let is_rgb = disp.format == PixelFormat::Rgb;
+        let stride = disp.stride;
+        let mut fb = disp.gop.frame_buffer();
+        let fb_ptr = fb.as_mut_ptr() as *mut u32;
+        let fb_u32_len = fb.size() / 4;
+
+        if !is_rgb {
+            for py in y0..y1 {
+                let row_off = py * stride + x0;
+                if row_off + copy_w > fb_u32_len {
+                    break;
+                }
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.buf.as_ptr().add(py * lw + x0),
+                        fb_ptr.add(row_off),
+                        copy_w,
+                    );
+                }
+            }
+        } else {
+            if self.row_scratch.len() < copy_w {
+                self.row_scratch.resize(copy_w, 0);
+            }
+            for py in y0..y1 {
+                let row_off = py * stride + x0;
+                if row_off + copy_w > fb_u32_len {
+                    break;
+                }
+                let src = &self.buf[py * lw + x0..py * lw + x1];
+                for (i, &v) in src.iter().enumerate() {
+                    self.row_scratch[i] =
+                        ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff);
+                }
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.row_scratch.as_ptr(),
+                        fb_ptr.add(row_off),
+                        copy_w,
+                    );
+                }
+            }
+        }
+    }
+
     /// 把逻辑画布呈现到物理屏幕（处理旋转与 GOP 像素格式）。
     pub fn present(&mut self, disp: &mut Display) {
+        self.present_with_brightness(disp, 255);
+    }
+
+    /// 以指定亮度系数（0=纯黑，255=原亮度）呈现画布到物理屏幕，用于 60fps 平滑淡入/淡出。
+    pub fn present_with_brightness(&mut self, disp: &mut Display, brightness: u8) {
         let pw = disp.phys_w;
         let ph = disp.phys_h;
         let rot = disp.rotation;
         let lw = self.w;
         let lh = self.h;
 
-        let map_pixel = |px: usize, py: usize| -> u32 {
+        #[inline(always)]
+        fn scale_rgb(v: u32, mul: u32) -> u32 {
+            let r = (((v >> 16) & 0xff) * mul) >> 8;
+            let g = (((v >> 8) & 0xff) * mul) >> 8;
+            let b = ((v & 0xff) * mul) >> 8;
+            (r << 16) | (g << 8) | b
+        }
+
+        let map_pixel = |buf: &[u32], px: usize, py: usize| -> u32 {
             let (lx, ly) = match rot {
                 90 => (py, lh.saturating_sub(1 + px)),
                 180 => (lw.saturating_sub(1 + px), lh.saturating_sub(1 + py)),
@@ -347,7 +430,7 @@ impl Canvas {
                 _ => (px, py),
             };
             if lx < lw && ly < lh {
-                self.buf[ly * lw + lx]
+                buf[ly * lw + lx]
             } else {
                 0
             }
@@ -361,39 +444,107 @@ impl Canvas {
                 let fb_ptr = fb.as_mut_ptr() as *mut u32;
                 let fb_u32_len = fb.size() / 4;
 
-                if rot == 0 && !is_rgb && stride == pw && self.buf.len() <= fb_u32_len {
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(self.buf.as_ptr(), fb_ptr, self.buf.len());
+                if brightness == 0 {
+                    for py in 0..ph {
+                        let row_off = py * stride;
+                        if row_off + pw > fb_u32_len {
+                            break;
+                        }
+                        unsafe {
+                            core::ptr::write_bytes(fb_ptr.add(row_off), 0, pw);
+                        }
                     }
                     return;
                 }
+
+                if rot == 0 && !is_rgb && brightness == 255 {
+                    if stride == pw && self.buf.len() <= fb_u32_len {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(self.buf.as_ptr(), fb_ptr, self.buf.len());
+                        }
+                        return;
+                    }
+                    let copy_w = pw.min(lw);
+                    for py in 0..ph.min(lh) {
+                        let row_off = py * stride;
+                        if row_off + copy_w > fb_u32_len {
+                            break;
+                        }
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                self.buf.as_ptr().add(py * lw),
+                                fb_ptr.add(row_off),
+                                copy_w,
+                            );
+                        }
+                    }
+                    return;
+                }
+
+                if self.row_scratch.len() != pw {
+                    self.row_scratch.resize(pw, 0);
+                }
+                let mul = (brightness as u32) + 1;
+                let do_fade = brightness < 255;
 
                 for py in 0..ph {
                     let row_off = py * stride;
                     if row_off + pw > fb_u32_len {
                         break;
                     }
-                    for px in 0..pw {
-                        let v = map_pixel(px, py);
-                        let out = if is_rgb {
-                            ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff)
-                        } else {
-                            v
-                        };
-                        unsafe {
-                            fb_ptr.add(row_off + px).write_volatile(out);
+                    if rot == 0 && py < lh {
+                        let src_row = &self.buf[py * lw..(py * lw + pw.min(lw))];
+                        for (px, &raw) in src_row.iter().enumerate() {
+                            let v = if do_fade { scale_rgb(raw, mul) } else { raw };
+                            self.row_scratch[px] = if is_rgb {
+                                ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff)
+                            } else {
+                                v
+                            };
                         }
+                        for px in src_row.len()..pw {
+                            self.row_scratch[px] = 0;
+                        }
+                    } else {
+                        for px in 0..pw {
+                            let raw = map_pixel(&self.buf, px, py);
+                            let v = if do_fade { scale_rgb(raw, mul) } else { raw };
+                            self.row_scratch[px] = if is_rgb {
+                                ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff)
+                            } else {
+                                v
+                            };
+                        }
+                    }
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            self.row_scratch.as_ptr(),
+                            fb_ptr.add(row_off),
+                            pw,
+                        );
                     }
                 }
             }
             PixelFormat::Bitmask | PixelFormat::BltOnly => {
+                if brightness == 0 {
+                    let _ = disp.gop.blt(BltOp::VideoFill {
+                        color: BltPixel::new(0, 0, 0),
+                        dest: (0, 0),
+                        dims: (pw, ph),
+                    });
+                    return;
+                }
                 let total = pw * ph;
                 if self.blt_scratch.len() != total {
                     self.blt_scratch.resize(total, BltPixel::new(0, 0, 0));
                 }
+                let mul = (brightness as u32) + 1;
+                let do_fade = brightness < 255;
                 for py in 0..ph {
                     for px in 0..pw {
-                        let c = Color::from_u32(map_pixel(px, py));
+                        let raw = map_pixel(&self.buf, px, py);
+                        let v = if do_fade { scale_rgb(raw, mul) } else { raw };
+                        let c = Color::from_u32(v);
                         self.blt_scratch[py * pw + px] = BltPixel::new(c.r, c.g, c.b);
                     }
                 }

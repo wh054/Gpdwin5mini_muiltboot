@@ -125,11 +125,15 @@ fn default_desc(a: &Action, zh: bool) -> String {
 pub struct UiState {
     pub lang: Lang,
     pub selected: usize,
+    /// 平滑缓动中的选中行浮点索引，用于 60fps 滑动高亮框动画
+    pub cursor_pos: f32,
     pub countdown: Option<i32>,
     pub error: Option<String>,
     pub in_advanced: bool,
     pub advanced_items: Vec<(Handle, String, String)>,
     pub advanced_selected: usize,
+    /// 高级启动菜单中平滑缓动的高亮框浮点索引
+    pub adv_cursor_pos: f32,
 }
 
 impl UiState {
@@ -169,67 +173,9 @@ pub fn render(canvas: &mut Canvas, text: &mut TextRenderer, cfg: &Config, items:
     }
 
     // 2. 左侧列表区域
-    let list_x = pad_x;
-    let list_y = top_y + 68;
-    let list_w = ((w - pad_x * 2) as f32 * 0.44) as i32;
-    let avail_h = h - list_y - 72;
-    let row_h = (avail_h / (items.len().max(1) as i32)).clamp(38, 54);
+    let (list_x, list_y, list_w, avail_h) = main_list_bounds(w, h, pad_x, top_y);
     let item_px = ((h as f32) * 0.025).clamp(14.0, 21.0);
-
-    // 最多显示可见行数，超出时做滚动窗口
-    let max_visible = (avail_h / row_h).max(1) as usize;
-    let scroll_start = if st.selected >= max_visible {
-        st.selected + 1 - max_visible
-    } else {
-        0
-    };
-
-    for (vis_i, idx) in (scroll_start..(scroll_start + max_visible).min(items.len())).enumerate() {
-        let item = &items[idx];
-        let ry = list_y + (vis_i as i32) * row_h;
-        let selected = idx == st.selected;
-
-        if selected {
-            canvas.fill_rounded_rect(list_x, ry + 2, list_w, row_h - 6, 10, ROW_SEL_BG);
-            canvas.stroke_rounded_rect(list_x, ry + 2, list_w, row_h - 6, 10, 2, GOLD);
-        }
-
-        // 左侧小图标徽章
-        let badge_c = if !item.present {
-            TEXT_DIM
-        } else if selected {
-            GOLD
-        } else {
-            TEXT_MUTED
-        };
-        let cy = ry + (row_h - 6) / 2 + 2;
-        canvas.stroke_circle(list_x + 22, cy, 10, badge_c);
-        let icon_ch = item.icon.chars().next().unwrap_or('>').to_string();
-        text.draw_text(canvas, list_x + 17, cy - 8, &icon_ch, 14.0, badge_c);
-
-        // 条目名称
-        let label = if zh { &item.title_zh } else { &item.title_en };
-        let label_c = if !item.present {
-            TEXT_DIM
-        } else if selected {
-            TEXT_PRIMARY
-        } else {
-            TEXT_MUTED
-        };
-        text.draw_text(
-            canvas,
-            list_x + 44,
-            cy - (item_px as i32 / 2) - 2,
-            label,
-            item_px,
-            label_c,
-        );
-
-        // 对子菜单项画右侧小箭头 `>`
-        if matches!(item.kind, MenuKind::AdvancedBoot | MenuKind::ToggleLang) {
-            text.draw_text(canvas, list_x + list_w - 24, cy - 8, ">", 15.0, TEXT_DIM);
-        }
-    }
+    render_main_list(canvas, text, items, st, list_x, list_y, list_w, avail_h, h, zh);
 
     // 3. 右侧预览与详情面板
     let right_x = list_x + list_w + (w / 18).max(32);
@@ -329,6 +275,146 @@ pub fn render(canvas: &mut Canvas, text: &mut TextRenderer, cfg: &Config, items:
     text.draw_text(canvas, pad_x, h - 30, hints, small_px * 0.88, TEXT_DIM);
 }
 
+fn main_list_bounds(w: i32, h: i32, pad_x: i32, top_y: i32) -> (i32, i32, i32, i32) {
+    let list_x = pad_x;
+    let list_y = top_y + 68;
+    let list_w = ((w - pad_x * 2) as f32 * 0.44) as i32;
+    let avail_h = h - list_y - 72;
+    (list_x, list_y, list_w, avail_h)
+}
+
+fn render_main_list(
+    canvas: &mut Canvas,
+    text: &mut TextRenderer,
+    items: &[MenuItem],
+    st: &UiState,
+    list_x: i32,
+    list_y: i32,
+    list_w: i32,
+    avail_h: i32,
+    h: i32,
+    zh: bool,
+) {
+    let row_h = (avail_h / (items.len().max(1) as i32)).clamp(38, 54);
+    let item_px = ((h as f32) * 0.025).clamp(14.0, 21.0);
+
+    // 最多显示可见行数，超出时做滚动窗口
+    let max_visible = (avail_h / row_h).max(1) as usize;
+    let scroll_start = if st.selected >= max_visible {
+        st.selected + 1 - max_visible
+    } else {
+        0
+    };
+
+    // 先绘制平滑滑动的选中高亮框（根据 cursor_pos 浮点位置缓动）
+    if !items.is_empty() {
+        let rel = (st.cursor_pos - (scroll_start as f32))
+            .clamp(0.0, (max_visible.saturating_sub(1)) as f32);
+        let sel_ry = list_y + libm::roundf(rel * (row_h as f32)) as i32;
+        canvas.fill_rounded_rect(list_x, sel_ry + 2, list_w, row_h - 6, 10, ROW_SEL_BG);
+        canvas.stroke_rounded_rect(list_x, sel_ry + 2, list_w, row_h - 6, 10, 2, GOLD);
+    }
+
+    for (vis_i, idx) in (scroll_start..(scroll_start + max_visible).min(items.len())).enumerate() {
+        let item = &items[idx];
+        let ry = list_y + (vis_i as i32) * row_h;
+        let selected = libm::fabsf((idx as f32) - st.cursor_pos) < 0.5;
+
+        // 左侧小图标徽章
+        let badge_c = if !item.present {
+            TEXT_DIM
+        } else if selected {
+            GOLD
+        } else {
+            TEXT_MUTED
+        };
+        let cy = ry + (row_h - 6) / 2 + 2;
+        canvas.stroke_circle(list_x + 22, cy, 10, badge_c);
+        let icon_ch = item.icon.chars().next().unwrap_or('>').to_string();
+        text.draw_text(canvas, list_x + 17, cy - 8, &icon_ch, 14.0, badge_c);
+
+        // 条目名称
+        let label = if zh { &item.title_zh } else { &item.title_en };
+        let label_c = if !item.present {
+            TEXT_DIM
+        } else if selected {
+            TEXT_PRIMARY
+        } else {
+            TEXT_MUTED
+        };
+        text.draw_text(
+            canvas,
+            list_x + 44,
+            cy - (item_px as i32 / 2) - 2,
+            label,
+            item_px,
+            label_c,
+        );
+
+        // 对子菜单项画右侧小箭头 `>`
+        if matches!(item.kind, MenuKind::AdvancedBoot | MenuKind::ToggleLang) {
+            text.draw_text(canvas, list_x + list_w - 24, cy - 8, ">", 15.0, TEXT_DIM);
+        }
+    }
+}
+
+/// 仅重绘滑动中的列表脏矩形区域并返回 (x, y, w, h)，避免全屏重绘与全屏显存拷贝，实现真 60fps 滑动。
+pub fn render_cursor_dirty(
+    canvas: &mut Canvas,
+    text: &mut TextRenderer,
+    items: &[MenuItem],
+    st: &UiState,
+) -> (i32, i32, i32, i32) {
+    let w = canvas.w as i32;
+    let h = canvas.h as i32;
+    let pad_x = (w / 14).max(36);
+    let top_y = (h / 12).max(28);
+    let zh = st.is_zh(text);
+
+    if st.in_advanced {
+        let list_y = top_y + 62 + 38;
+        let box_w = w - pad_x * 2;
+        let box_h = h - list_y - 68;
+        let small_px = ((h as f32) * 0.022).clamp(12.0, 18.0);
+        // 清空列表框内部并重画
+        canvas.fill_rect(pad_x + 2, list_y + 2, box_w - 4, box_h - 4, PANEL_BG);
+        if !st.advanced_items.is_empty() {
+            let row_h = 34;
+            let max_vis = ((box_h - 16) / row_h).max(1) as usize;
+            let start = if st.advanced_selected >= max_vis {
+                st.advanced_selected + 1 - max_vis
+            } else {
+                0
+            };
+            let rel = (st.adv_cursor_pos - (start as f32))
+                .clamp(0.0, (max_vis.saturating_sub(1)) as f32);
+            let sel_ry = list_y + 10 + libm::roundf(rel * (row_h as f32)) as i32;
+            canvas.fill_rounded_rect(pad_x + 10, sel_ry, box_w - 20, row_h - 4, 6, ROW_SEL_BG);
+            canvas.stroke_rounded_rect(pad_x + 10, sel_ry, box_w - 20, row_h - 4, 6, 1, GOLD);
+            for (vi, idx) in (start..(start + max_vis).min(st.advanced_items.len())).enumerate() {
+                let (_, vol, path) = &st.advanced_items[idx];
+                let ry = list_y + 10 + (vi as i32) * row_h;
+                let sel = libm::fabsf((idx as f32) - st.adv_cursor_pos) < 0.5;
+                let line = format!("[{}]  {}", vol, path);
+                text.draw_text(
+                    canvas,
+                    pad_x + 22,
+                    ry + 7,
+                    &line,
+                    small_px,
+                    if sel { TEXT_PRIMARY } else { TEXT_MUTED },
+                );
+            }
+        }
+        return (pad_x + 2, list_y + 2, box_w - 4, box_h - 4);
+    }
+
+    let (list_x, list_y, list_w, avail_h) = main_list_bounds(w, h, pad_x, top_y);
+    canvas.fill_rect(list_x, list_y, list_w, avail_h, BG);
+    render_main_list(canvas, text, items, st, list_x, list_y, list_w, avail_h, h, zh);
+    (list_x, list_y, list_w, avail_h)
+}
+
 fn render_advanced(
     canvas: &mut Canvas,
     text: &mut TextRenderer,
@@ -364,14 +450,16 @@ fn render_advanced(
         } else {
             0
         };
+        let rel = (st.adv_cursor_pos - (start as f32))
+            .clamp(0.0, (max_vis.saturating_sub(1)) as f32);
+        let sel_ry = list_y + 10 + libm::roundf(rel * (row_h as f32)) as i32;
+        canvas.fill_rounded_rect(pad_x + 10, sel_ry, box_w - 20, row_h - 4, 6, ROW_SEL_BG);
+        canvas.stroke_rounded_rect(pad_x + 10, sel_ry, box_w - 20, row_h - 4, 6, 1, GOLD);
+
         for (vi, idx) in (start..(start + max_vis).min(st.advanced_items.len())).enumerate() {
             let (_, vol, path) = &st.advanced_items[idx];
             let ry = list_y + 10 + (vi as i32) * row_h;
-            let sel = idx == st.advanced_selected;
-            if sel {
-                canvas.fill_rounded_rect(pad_x + 10, ry, box_w - 20, row_h - 4, 6, ROW_SEL_BG);
-                canvas.stroke_rounded_rect(pad_x + 10, ry, box_w - 20, row_h - 4, 6, 1, GOLD);
-            }
+            let sel = libm::fabsf((idx as f32) - st.adv_cursor_pos) < 0.5;
             let line = format!("[{}]  {}", vol, path);
             text.draw_text(
                 canvas,
